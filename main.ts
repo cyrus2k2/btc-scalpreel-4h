@@ -1,31 +1,37 @@
 // ScalpReel — a mean-reversion scalping bot for the make.fun cbBTC 4-hour race.
 //
-// The bot watches the latest close against a short simple moving average.
-// When price dips far enough below the average it buys a fixed fraction of
-// available cash (subject to the race's max-weight cap and minimum
-// notional); when price recovers above the entry, falls to the stop, or the
-// position has been held too long, it sells the whole position. Orders fill
-// at the next bar's open, so every signal is acted on one bar later and the
-// thresholds are sized to clear the ~6 bps round-trip cost.
+// The bot watches the latest close against a 20-bar simple moving average
+// and buys only extreme dislocations: the close at least 40 bps below the
+// SMA. The selectivity is forced by the race's economics — a full-size
+// round trip costs about 26 bps in fees, slippage and price impact, so
+// only outsized moves can clear costs, and ordinary dips are deliberately
+// ignored. A position is sold in full at +100 bps take-profit, at a
+// -30 bps stop, or after a 90-bar maximum hold, with a 2-bar cooldown
+// between orders; orders fill at the next bar's open, so every signal is
+// acted on one bar later. Sizing is 40% of available cash per entry
+// (further limited by the race's max-weight cap) with a $100 minimum
+// notional, and the bot only ever holds one position in the race's single
+// symbol and never adds to it.
 //
-// Race guardrails shape the tuning: ranking requires at least 20 trades on
-// the 4-hour window and a maximum drawdown of 25%, so the bot is built for
-// pace and survival rather than for a few perfect calls. The 14 bps entry
-// dip and 25-bar maximum hold keep trades frequent on 1-minute bars, the
-// 40%-of-cash bet (further limited by the position weight cap) means no
-// single stop-out can approach the drawdown limit, and the 70 bps stop cuts
-// a losing position long before it can compound. The bot only ever holds
-// one position in the race's single symbol and never adds to it.
+// MODE 0 (mean-reversion entries, as described above) is the mode actually
+// used; MODE 1 (momentum entries above the SMA) was tested on the
+// published dev window and lost. On that dev window this configuration
+// graded net positive, while every higher-frequency variant tested —
+// shallower entry thresholds, tighter exits, the momentum mode — was net
+// negative after costs. The entry threshold is fixed in bps, so if the
+// live race window turns out more volatile than the dev window, the same
+// threshold will naturally trigger more often.
 
 import { runBars, type BarsState, type OrderInput } from "./vendor/makefun-bars.ts";
 
 // Tunables (basis points are 1/100 of a percent).
+const MODE = 0;              // 0 = mean-reversion (buy dips below SMA), 1 = momentum (buy strength above SMA)
 const SMA_LEN = 20;          // closes in the moving average
-const ENTRY_BPS = 14;        // buy when close <= SMA * (1 - ENTRY_BPS/10000)
-const EXIT_BPS = 12;         // take profit at entry * (1 + EXIT_BPS/10000)
-const STOP_BPS = 70;         // stop out at entry * (1 - STOP_BPS/10000)
-const MAX_HOLD = 25;         // bars; exit regardless after this long
-const COOLDOWN = 3;          // bars between orders
+const ENTRY_BPS = 40;        // buy when close <= SMA * (1 - 40/10000): only extreme dislocations
+const EXIT_BPS = 100;        // take profit at entry * (1 + 100/10000)
+const STOP_BPS = 30;         // stop out at entry * (1 - 30/10000)
+const MAX_HOLD = 90;         // bars; exit regardless after this long
+const COOLDOWN = 2;          // bars between orders
 const BET_FRAC_BPS = 4000;   // 40% of cash per entry, before caps
 const MIN_NOTIONAL_USD = 100;
 
@@ -77,10 +83,17 @@ await runBars({
       exitPending = false;
     }
 
-    // Entry: flat, cooled down, average ready, price dipped below it.
+    // Entry: flat, cooled down, average ready, and the MODE signal fires —
+    // a dip below the average in mean-reversion mode, strength above it in
+    // momentum mode.
     if (!holding && !exitPending && seq - lastOrderSeq >= COOLDOWN) {
       const avg = sma();
-      if (avg !== null && close <= avg * (1 - ENTRY_BPS / 10000)) {
+      const entrySignal =
+        avg !== null &&
+        (MODE === 1
+          ? close >= avg * (1 + ENTRY_BPS / 10000)
+          : close <= avg * (1 - ENTRY_BPS / 10000));
+      if (entrySignal) {
         let notional = (state.cash * BigInt(BET_FRAC_BPS)) / 10000n;
         const cap = (state.equity * BigInt(maxWeightBps)) / 10000n;
         if (cap < notional) notional = cap;
